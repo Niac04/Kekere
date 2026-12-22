@@ -1,440 +1,415 @@
-// --- Mode tab switching ---
-const modeTabs = document.querySelectorAll('.mode-tab');
-const modePanels = {
-  compress: document.getElementById('compress-mode'),
-  merge: document.getElementById('merge-mode'),
-  split: document.getElementById('split-mode'),
-  rotate: document.getElementById('rotate-mode'),
-  protect: document.getElementById('protect-mode'),
-  unlock: document.getElementById('unlock-mode'),
-};
+const LIMITS = window.KEKERE;
+const $ = id => document.getElementById(id);
 
-modeTabs.forEach(tab => {
-  tab.addEventListener('click', () => {
-    modeTabs.forEach(t => t.classList.remove('active'));
-    tab.classList.add('active');
-    const mode = tab.dataset.mode;
-    Object.entries(modePanels).forEach(([name, panel]) => {
-      panel.classList.toggle('hidden', name !== mode);
-    });
-    resultsSection.classList.add('hidden');
-  });
-});
+// Builds an element. Text is always set as text, never HTML, so a strangely
+// named file can not run code in the page.
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
 
-// --- Target size toggle ---
-const targetEnabled = document.getElementById('target-enabled');
-const targetInputWrap = document.getElementById('target-input-wrap');
-const targetMbInput = document.getElementById('target-mb');
-const presetRow = document.querySelector('.preset-row');
-
-targetEnabled.addEventListener('change', () => {
-  targetInputWrap.classList.toggle('hidden', !targetEnabled.checked);
-  presetRow.style.opacity = targetEnabled.checked ? '0.4' : '1';
-  presetRow.style.pointerEvents = targetEnabled.checked ? 'none' : 'auto';
-});
-
-// --- Shared helpers ---
 function formatBytes(bytes) {
   if (bytes < 1024) return bytes + ' B';
   if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
   return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
 }
 
-const resultsSection = document.getElementById('results');
-const resultsList = document.getElementById('results-list');
-const downloadLink = document.getElementById('download-link');
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
-// --- Compress mode ---
-const dropzone = document.getElementById('dropzone');
-const fileInput = document.getElementById('file-input');
-const fileListEl = document.getElementById('file-list');
-const compressBtn = document.getElementById('compress-btn');
-const form = document.getElementById('compress-form');
-
-let selectedFiles = [];
-
-function renderFileList() {
-  fileListEl.innerHTML = '';
-  selectedFiles.forEach((f, i) => {
-    const row = document.createElement('div');
-    row.className = 'file-row';
-    row.innerHTML = `
-      <span class="fname">${f.name}</span>
-      <span class="fright">
-        <span class="fsize">${formatBytes(f.size)}</span>
-        <button type="button" class="fremove" data-index="${i}" aria-label="Remove ${f.name}">×</button>
-      </span>
-    `;
-    fileListEl.appendChild(row);
-  });
-  fileListEl.querySelectorAll('.fremove').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const idx = parseInt(btn.dataset.index, 10);
-      selectedFiles.splice(idx, 1);
-      renderFileList();
-    });
-  });
-  compressBtn.disabled = selectedFiles.length === 0;
+// --- Messages and progress ---
+function showMessage(text) {
+  $('message').textContent = text;
+  $('message').classList.toggle('hidden', !text);
+  if (text) $('message').scrollIntoView({ block: 'nearest' });
 }
 
-dropzone.addEventListener('click', () => fileInput.click());
-dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('drag-over'); });
-dropzone.addEventListener('dragleave', () => dropzone.classList.remove('drag-over'));
-dropzone.addEventListener('drop', (e) => {
-  e.preventDefault();
-  dropzone.classList.remove('drag-over');
-  selectedFiles = Array.from(e.dataTransfer.files).filter(f => f.type === 'application/pdf');
-  renderFileList();
-});
-fileInput.addEventListener('change', () => {
-  selectedFiles = Array.from(fileInput.files);
-  renderFileList();
-});
+let clock = null;
 
-form.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  if (selectedFiles.length === 0) return;
+function showProgress(text, fraction) {
+  $('progress').classList.remove('hidden');
+  $('progress-text').textContent = text;
+  const fill = $('progress-fill');
+  fill.classList.toggle('busy', fraction === undefined);
+  fill.style.width = fraction === undefined ? '' : `${Math.round(fraction * 100)}%`;
+}
 
-  const formData = new FormData();
-  selectedFiles.forEach(f => formData.append('pdfs', f));
+function hideProgress() {
+  clearInterval(clock);
+  $('progress').classList.add('hidden');
+}
 
-  if (targetEnabled.checked && targetMbInput.value) {
-    formData.append('target_mb', targetMbInput.value);
-  } else {
-    const preset = form.querySelector('input[name="preset"]:checked').value;
-    formData.append('preset', preset);
-  }
-
-  compressBtn.disabled = true;
-  compressBtn.classList.add('working');
-  compressBtn.textContent = 'Squeezing…';
-
-  try {
-    const res = await fetch('/compress', { method: 'POST', body: formData });
-    const data = await res.json();
-    if (!res.ok) { alert(data.error || 'Something went wrong.'); return; }
-    showCompressResults(data);
-  } catch (err) {
-    alert('Upload failed. Check your connection and try again.');
-  } finally {
-    compressBtn.disabled = false;
-    compressBtn.classList.remove('working');
-    compressBtn.textContent = 'Squeeze it';
-  }
-});
-
-function showCompressResults(data) {
-  resultsList.innerHTML = '';
-  resultsSection.classList.remove('hidden');
-
-  data.results.forEach(r => {
-    const item = document.createElement('div');
-    item.className = 'result-item';
-
-    if (r.error) {
-      item.innerHTML = `<div class="result-name"><span>${r.filename}</span></div><div class="result-error">${r.error}</div>`;
-      resultsList.appendChild(item);
-      return;
-    }
-
-    item.innerHTML = `
-      <div class="result-name"><span>${r.filename}</span></div>
-      <div class="squeeze-track"><div class="squeeze-fill" style="width:100%"></div></div>
-      <div class="result-stats">
-        <span>${formatBytes(r.before_bytes)} → ${formatBytes(r.after_bytes)}</span>
-        <span class="saved">−${r.saved_pct}%</span>
-      </div>
-      ${r.note ? `<div class="result-error" style="margin-top:6px;color:var(--cream-dim);">${r.note}</div>` : ''}
-    `;
-    resultsList.appendChild(item);
-
-    const fill = item.querySelector('.squeeze-fill');
-    const remainingPct = Math.max(100 - r.saved_pct, 4);
-    requestAnimationFrame(() => { setTimeout(() => { fill.style.width = remainingPct + '%'; }, 80); });
+// Sends a form with upload progress, which fetch() can not report.
+function send(url, formData, workingLabel) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url);
+    xhr.upload.onprogress = e => {
+      if (e.lengthComputable) {
+        showProgress(`Uploading ${formatBytes(e.loaded)} of ${formatBytes(e.total)}`, e.loaded / e.total);
+      }
+    };
+    xhr.upload.onload = () => {
+      const started = Date.now();
+      const tick = () => {
+        const s = Math.round((Date.now() - started) / 1000);
+        showProgress(s < 8 ? workingLabel : `${workingLabel} ${s} seconds so far. Big files can take a minute or two.`);
+      };
+      tick();
+      clearInterval(clock);
+      clock = setInterval(tick, 1000);
+    };
+    xhr.onload = () => {
+      let data = null;
+      try { data = JSON.parse(xhr.responseText); } catch (err) { /* handled below */ }
+      if (data && xhr.status < 400) resolve(data);
+      else if (data && data.error) reject(new Error(data.error));
+      else if (xhr.status === 413) reject(new Error('That upload is too big for the server.'));
+      else reject(new Error('The server took too long or was busy. Try a smaller file, or try again in a moment.'));
+    };
+    xhr.onerror = () => reject(new Error('The connection dropped. Your files are still selected, so just try again.'));
+    xhr.send(formData);
   });
+}
 
+// --- Tabs ---
+document.querySelectorAll('.mode-tab').forEach(tab => {
+  tab.addEventListener('click', () => {
+    document.querySelectorAll('.mode-tab').forEach(t => {
+      const on = t === tab;
+      t.classList.toggle('active', on);
+      t.setAttribute('aria-pressed', on);
+      $(`${t.dataset.mode}-mode`).classList.toggle('hidden', !on);
+    });
+    showMessage('');
+    $('results').classList.add('hidden');
+  });
+});
+
+// --- Results ---
+let currentJob = null;
+
+function showResults(data, items, downloadLabel) {
+  currentJob = data.job_id;
+  $('results-list').replaceChildren(...items);
+  $('results-title').textContent = data.download_url ? 'Done' : 'That did not work';
+  const link = $('download-link');
+  link.classList.toggle('hidden', !data.download_url);
+  $('delete-btn').classList.toggle('hidden', !data.download_url);
+  $('keep-note').classList.toggle('hidden', !data.download_url);
   if (data.download_url) {
-    downloadLink.href = data.download_url;
-    downloadLink.style.display = 'block';
-    downloadLink.textContent = 'Download';
-  } else {
-    downloadLink.style.display = 'none';
+    link.href = data.download_url;
+    link.textContent = downloadLabel;
   }
-  resultsSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  $('results').classList.remove('hidden');
+  $('results').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  $('results-title').focus({ preventScroll: true });
 }
 
-// --- Merge mode ---
-const mergeDropzone = document.getElementById('merge-dropzone');
-const mergeFileInput = document.getElementById('merge-file-input');
-const mergeFileListEl = document.getElementById('merge-file-list');
-const mergeBtn = document.getElementById('merge-btn');
-const mergeForm = document.getElementById('merge-form');
-
-let mergeFiles = [];
-
-function renderMergeFileList() {
-  mergeFileListEl.innerHTML = '';
-  mergeFiles.forEach((f, i) => {
-    const row = document.createElement('div');
-    row.className = 'file-row';
-    row.innerHTML = `
-      <span class="fname">${i + 1}. ${f.name}</span>
-      <span class="fright">
-        <span class="fsize">${formatBytes(f.size)}</span>
-        <button type="button" class="fremove" data-index="${i}" aria-label="Remove ${f.name}">×</button>
-      </span>
-    `;
-    mergeFileListEl.appendChild(row);
-  });
-  mergeFileListEl.querySelectorAll('.fremove').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const idx = parseInt(btn.dataset.index, 10);
-      mergeFiles.splice(idx, 1);
-      renderMergeFileList();
-    });
-  });
-  mergeBtn.disabled = mergeFiles.length < 2;
-}
-
-mergeDropzone.addEventListener('click', () => mergeFileInput.click());
-mergeDropzone.addEventListener('dragover', (e) => { e.preventDefault(); mergeDropzone.classList.add('drag-over'); });
-mergeDropzone.addEventListener('dragleave', () => mergeDropzone.classList.remove('drag-over'));
-mergeDropzone.addEventListener('drop', (e) => {
-  e.preventDefault();
-  mergeDropzone.classList.remove('drag-over');
-  mergeFiles = Array.from(e.dataTransfer.files).filter(f => f.type === 'application/pdf');
-  renderMergeFileList();
-});
-mergeFileInput.addEventListener('change', () => {
-  mergeFiles = Array.from(mergeFileInput.files);
-  renderMergeFileList();
-});
-
-mergeForm.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  if (mergeFiles.length < 2) return;
-
-  const formData = new FormData();
-  mergeFiles.forEach(f => formData.append('pdfs', f));
-
-  mergeBtn.disabled = true;
-  mergeBtn.classList.add('working');
-  mergeBtn.textContent = 'Merging…';
-
+$('delete-btn').addEventListener('click', async () => {
   try {
-    const res = await fetch('/merge', { method: 'POST', body: formData });
-    const data = await res.json();
-    if (!res.ok) { alert(data.error || 'Something went wrong.'); return; }
-    showMergeResults(data);
+    const res = await fetch(`/delete/${currentJob}`, { method: 'POST' });
+    if (!res.ok || !(await res.json()).deleted) throw new Error();
+    $('results').classList.add('hidden');
+    $('results-list').replaceChildren();
+    showMessage('');
+    showProgress('Your files have been deleted from the server.', 1);
   } catch (err) {
-    alert('Upload failed. Check your connection and try again.');
-  } finally {
-    mergeBtn.disabled = false;
-    mergeBtn.classList.remove('working');
-    mergeBtn.textContent = 'Merge into one PDF';
+    showMessage('Could not delete the files just now. They will still be removed automatically.');
   }
 });
 
-function showMergeResults(data) {
-  resultsList.innerHTML = '';
-  resultsSection.classList.remove('hidden');
+$('again-btn').addEventListener('click', () => {
+  $('results').classList.add('hidden');
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+});
 
-  const item = document.createElement('div');
-  item.className = 'result-item';
-  item.innerHTML = `
-    <div class="result-name"><span>${data.files_merged} files merged into one PDF</span></div>
-    <div class="result-stats"><span>Final size: ${formatBytes(data.after_bytes)}</span></div>
-  `;
-  resultsList.appendChild(item);
-
-  downloadLink.href = data.download_url;
-  downloadLink.style.display = 'block';
-  downloadLink.textContent = 'Download merged PDF';
-  resultsSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
+function simpleResult(headline, stat) {
+  const item = el('div', 'result-item');
+  const name = el('div', 'result-name');
+  name.append(el('span', '', headline));
+  item.append(name);
+  if (stat) {
+    const stats = el('div', 'result-stats');
+    stats.append(el('span', '', stat));
+    item.append(stats);
+  }
+  return item;
 }
 
-// --- Generic single-file tool handler (used by Split, Rotate, Protect, Unlock) ---
-function setupSingleFileTool({ dropzoneId, fileInputId, fileListId, btnId, formId, endpoint, collectExtraFormData, renderResult, workingLabel, idleLabel }) {
-  const dz = document.getElementById(dropzoneId);
-  const input = document.getElementById(fileInputId);
-  const listEl = document.getElementById(fileListId);
-  const btn = document.getElementById(btnId);
-  const formEl = document.getElementById(formId);
+// Tells the user what reaching their target size cost in quality.
+const COST_TITLES = {
+  none: 'No visible quality loss',
+  mild: 'Target reached with a small quality cost',
+  strong: 'Target reached, but quality dropped',
+  extreme: 'Target reached, but this file may be hard to read',
+};
 
-  let file = null;
+function buildCostPanel(r) {
+  const panel = document.createElement('div');
+  panel.className = `cost-panel ${r.hit_target ? r.severity : 'extreme'}`;
 
-  function render() {
-    listEl.innerHTML = '';
-    if (file) {
-      const row = document.createElement('div');
-      row.className = 'file-row';
-      row.innerHTML = `
-        <span class="fname">${file.name}</span>
-        <span class="fright">
-          <span class="fsize">${formatBytes(file.size)}</span>
-          <button type="button" class="fremove" aria-label="Remove ${file.name}">×</button>
-        </span>
-      `;
-      listEl.appendChild(row);
-      row.querySelector('.fremove').addEventListener('click', () => {
-        file = null;
-        input.value = '';
-        render();
-      });
-    }
-    btn.disabled = !file;
+  const title = document.createElement('p');
+  title.className = 'cost-title';
+  title.textContent = r.hit_target
+    ? COST_TITLES[r.severity]
+    : `${r.target_mb} MB is not possible for this PDF. This is the smallest it can go.`;
+  panel.appendChild(title);
+
+  if (r.cons.length) {
+    const list = document.createElement('ul');
+    r.cons.forEach(text => {
+      const li = document.createElement('li');
+      li.textContent = text;
+      list.appendChild(li);
+    });
+    panel.appendChild(list);
   }
 
-  dz.addEventListener('click', () => input.click());
-  dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('drag-over'); });
-  dz.addEventListener('dragleave', () => dz.classList.remove('drag-over'));
-  dz.addEventListener('drop', (e) => {
+  if (r.sharp_bytes) {
+    // Round up so the suggested target really does fit
+    const suggestion = Math.ceil(r.sharp_bytes / 1e5) / 10;
+    if (suggestion * 1e6 < r.before_bytes) {
+      const tip = document.createElement('p');
+      tip.className = 'cost-tip';
+      tip.textContent = `Need the pages to stay as they are? Try a target of ${suggestion} MB. That is the smallest size that does not turn any page into a picture.`;
+      panel.appendChild(tip);
+    }
+  }
+  return panel;
+}
+
+function compressResult(r, showLinks) {
+  const item = simpleResult(r.filename);
+  if (r.error) {
+    item.append(el('div', 'result-error', r.error));
+    return item;
+  }
+
+  const track = el('div', 'squeeze-track');
+  const fill = el('div', 'squeeze-fill');
+  track.append(fill);
+  const stats = el('div', 'result-stats');
+  stats.append(
+    el('span', '', `${formatBytes(r.before_bytes)} → ${formatBytes(r.after_bytes)}`),
+    el('span', 'saved', r.saved_pct > 0 ? `${r.saved_pct}% smaller` : 'Already as small as this gets'),
+  );
+  item.append(track, stats);
+  if (r.cons) item.append(buildCostPanel(r));
+
+  const links = el('div', 'result-links');
+  const look = el('a', '', 'Look at it first');
+  look.href = `${r.download_url}?view=1`;
+  look.target = '_blank';
+  look.rel = 'noopener';
+  links.append(look);
+  if (showLinks) {
+    const get = el('a', '', 'Download this one');
+    get.href = r.download_url;
+    links.append(get);
+  }
+  item.append(links);
+
+  setTimeout(() => { fill.style.width = `${Math.max(100 - r.saved_pct, 4)}%`; }, 80);
+  return item;
+}
+
+// --- One handler for all six tools ---
+function setupTool({ name, multiple = false, minFiles = 1, ordered = false, working, label, extra, render }) {
+  const prefix = name === 'compress' ? '' : `${name}-`;
+  const zone = $(`${prefix}dropzone`);
+  const input = $(`${prefix}file-input`);
+  const listEl = $(`${prefix}file-list`);
+  const btn = $(`${name}-btn`);
+  const form = $(`${name}-form`);
+  let files = [];
+  let busy = false;
+
+  // Checks everything before uploading, so nobody pays for a doomed upload.
+  function add(incoming) {
+    const problems = [];
+    for (const f of incoming) {
+      const isPdf = f.type === 'application/pdf' || /\.pdf$/i.test(f.name);
+      if (!isPdf) { problems.push(`${f.name} is not a PDF.`); continue; }
+      if (f.size > LIMITS.maxFileMb * 1048576) { problems.push(`${f.name} is over the ${LIMITS.maxFileMb}MB limit.`); continue; }
+      if (!multiple) { files = [f]; continue; }
+      if (files.some(x => x.name === f.name && x.size === f.size && x.lastModified === f.lastModified)) continue;
+      if (files.length >= LIMITS.maxFiles) { problems.push(`Only ${LIMITS.maxFiles} files fit in one go, so ${f.name} was left out.`); continue; }
+      if (files.reduce((sum, x) => sum + x.size, f.size) > LIMITS.maxTotalMb * 1048576 * 0.99) {
+        problems.push(`${f.name} would take you over ${LIMITS.maxTotalMb}MB in total.`); continue;
+      }
+      files.push(f);
+    }
+    showMessage(problems.join(' '));
+    renderList();
+  }
+
+  function move(i, step) {
+    [files[i], files[i + step]] = [files[i + step], files[i]];
+    renderList();
+  }
+
+  function rowButton(className, symbol, description, onClick) {
+    const b = el('button', className, symbol);
+    b.type = 'button';
+    b.disabled = busy;
+    b.setAttribute('aria-label', description);
+    b.addEventListener('click', onClick);
+    return b;
+  }
+
+  function renderList() {
+    listEl.replaceChildren(...files.map((f, i) => {
+      const row = el('div', 'file-row');
+      const right = el('span', 'fright');
+      right.append(el('span', 'fsize', formatBytes(f.size)));
+      if (ordered && files.length > 1) {
+        const up = rowButton('fmove', '↑', `Move ${f.name} up`, () => move(i, -1));
+        const down = rowButton('fmove', '↓', `Move ${f.name} down`, () => move(i, 1));
+        up.disabled = busy || i === 0;
+        down.disabled = busy || i === files.length - 1;
+        right.append(up, down);
+      }
+      right.append(rowButton('fremove', '×', `Remove ${f.name}`, () => { files.splice(i, 1); renderList(); }));
+      row.append(el('span', 'fname', ordered ? `${i + 1}. ${f.name}` : f.name), right);
+      return row;
+    }));
+    btn.disabled = busy || files.length < minFiles;
+  }
+
+  zone.addEventListener('click', () => { if (!busy) input.click(); });
+  zone.addEventListener('keydown', e => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (!busy) input.click(); }
+  });
+  input.addEventListener('click', e => e.stopPropagation());
+  zone.addEventListener('dragover', e => { e.preventDefault(); zone.classList.add('drag-over'); });
+  zone.addEventListener('dragleave', () => zone.classList.remove('drag-over'));
+  zone.addEventListener('drop', e => {
     e.preventDefault();
-    dz.classList.remove('drag-over');
-    const dropped = Array.from(e.dataTransfer.files).filter(f => f.type === 'application/pdf');
-    if (dropped.length) { file = dropped[0]; render(); }
+    zone.classList.remove('drag-over');
+    if (!busy) add(Array.from(e.dataTransfer.files));
   });
   input.addEventListener('change', () => {
-    if (input.files.length) { file = input.files[0]; render(); }
+    add(Array.from(input.files));
+    input.value = '';  // lets the same file be picked again after removing it
   });
 
-  formEl.addEventListener('submit', async (e) => {
+  form.addEventListener('submit', async e => {
     e.preventDefault();
-    if (!file) return;
-
+    if (busy || files.length < minFiles) return;
     const formData = new FormData();
-    formData.append('pdfs', file);
-    collectExtraFormData(formData);
+    files.forEach(f => formData.append('pdfs', f));
+    if (extra) extra(formData);
 
-    btn.disabled = true;
+    busy = true;
+    renderList();
     btn.classList.add('working');
-    btn.textContent = workingLabel;
-
+    btn.textContent = working;
+    showMessage('');
+    $('results').classList.add('hidden');
+    showProgress('Starting upload', 0);
     try {
-      const res = await fetch(endpoint, { method: 'POST', body: formData });
-      const data = await res.json();
-      if (!res.ok) { alert(data.error || 'Something went wrong.'); return; }
-      renderResult(data);
+      render(await send(`/${name}`, formData, working));
     } catch (err) {
-      alert('Upload failed. Check your connection and try again.');
+      showMessage(err.message);
     } finally {
-      btn.disabled = false;
+      busy = false;
+      hideProgress();
       btn.classList.remove('working');
-      btn.textContent = idleLabel;
+      btn.textContent = label;
+      renderList();
     }
   });
 }
 
-function showSimpleResult(headline, statLine, downloadUrl, downloadLabel) {
-  resultsList.innerHTML = '';
-  resultsSection.classList.remove('hidden');
+// A file dropped just outside the box would otherwise replace the whole page.
+['dragover', 'drop'].forEach(type => window.addEventListener(type, e => e.preventDefault()));
 
-  const item = document.createElement('div');
-  item.className = 'result-item';
-  item.innerHTML = `
-    <div class="result-name"><span>${headline}</span></div>
-    ${statLine ? `<div class="result-stats"><span>${statLine}</span></div>` : ''}
-  `;
-  resultsList.appendChild(item);
+// --- Small form behaviours ---
+const targetEnabled = $('target-enabled');
+const targetMb = $('target-mb');
 
-  downloadLink.href = downloadUrl;
-  downloadLink.style.display = 'block';
-  downloadLink.textContent = downloadLabel;
-  resultsSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
+function syncTarget() {
+  const on = targetEnabled.checked;
+  ['target-input-wrap', 'target-chips', 'target-hint'].forEach(id => $(id).classList.toggle('hidden', !on));
+  targetMb.required = on;
+  targetMb.disabled = !on;
+  const presets = document.querySelector('#compress-form .preset-row');
+  presets.style.opacity = on ? '0.4' : '1';
+  presets.querySelectorAll('input').forEach(i => { i.disabled = on; });
 }
+targetEnabled.addEventListener('change', syncTarget);
+syncTarget();
 
-// --- Split ---
-const splitRangesWrap = document.getElementById('split-ranges-wrap');
-document.querySelectorAll('input[name="split-mode-choice"]').forEach(radio => {
-  radio.addEventListener('change', () => {
-    const isRanges = document.querySelector('input[name="split-mode-choice"]:checked').value === 'ranges';
-    splitRangesWrap.classList.toggle('hidden', !isRanges);
+document.querySelectorAll('.chip').forEach(chip => {
+  chip.addEventListener('click', () => { targetMb.value = chip.dataset.mb; });
+});
+
+function syncSplit() {
+  const ranges = document.querySelector('input[name="split-mode-choice"]:checked').value === 'ranges';
+  $('split-ranges-wrap').classList.toggle('hidden', !ranges);
+  $('split-ranges').required = ranges;
+}
+document.querySelectorAll('input[name="split-mode-choice"]').forEach(r => r.addEventListener('change', syncSplit));
+syncSplit();
+
+document.querySelectorAll('.pw-toggle').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const field = $(btn.dataset.for);
+    const show = field.type === 'password';
+    field.type = show ? 'text' : 'password';
+    btn.textContent = show ? 'Hide' : 'Show';
   });
 });
 
-setupSingleFileTool({
-  dropzoneId: 'split-dropzone',
-  fileInputId: 'split-file-input',
-  fileListId: 'split-file-list',
-  btnId: 'split-btn',
-  formId: 'split-form',
-  endpoint: '/split',
-  workingLabel: 'Splitting…',
-  idleLabel: 'Split it',
-  collectExtraFormData: (formData) => {
-    const mode = document.querySelector('input[name="split-mode-choice"]:checked').value;
-    formData.append('mode', mode);
-    if (mode === 'ranges') {
-      formData.append('ranges', document.getElementById('split-ranges').value);
-    }
+// --- The six tools ---
+setupTool({
+  name: 'compress', multiple: true, working: 'Squeezing…', label: 'Squeeze it',
+  extra: fd => {
+    if (targetEnabled.checked) fd.append('target_mb', targetMb.value);
+    else fd.append('preset', document.querySelector('input[name="preset"]:checked').value);
   },
-  renderResult: (data) => {
-    showSimpleResult(
-      `Split into ${data.files_created} file${data.files_created === 1 ? '' : 's'}`,
-      null,
-      data.download_url,
-      data.files_created > 1 ? 'Download all (.zip)' : 'Download'
-    );
+  render: data => {
+    const good = data.results.filter(r => !r.error).length;
+    showResults(data, data.results.map(r => compressResult(r, good > 1)), good > 1 ? 'Download all (.zip)' : 'Download');
   },
 });
 
-// --- Rotate ---
-setupSingleFileTool({
-  dropzoneId: 'rotate-dropzone',
-  fileInputId: 'rotate-file-input',
-  fileListId: 'rotate-file-list',
-  btnId: 'rotate-btn',
-  formId: 'rotate-form',
-  endpoint: '/rotate',
-  workingLabel: 'Rotating…',
-  idleLabel: 'Rotate it',
-  collectExtraFormData: (formData) => {
-    const angle = document.querySelector('input[name="rotate-angle"]:checked').value;
-    formData.append('angle', angle);
-    formData.append('pages', document.getElementById('rotate-pages').value || 'all');
-  },
-  renderResult: (data) => {
-    showSimpleResult(
-      `Rotated ${data.pages_rotated} of ${data.total_pages} pages`,
-      null,
-      data.download_url,
-      'Download'
-    );
-  },
+setupTool({
+  name: 'merge', multiple: true, minFiles: 2, ordered: true, working: 'Merging…', label: 'Merge into one PDF',
+  render: data => showResults(data,
+    [simpleResult(`${data.files_merged} files merged into one PDF`, `Final size: ${formatBytes(data.after_bytes)}`)],
+    'Download merged PDF'),
 });
 
-// --- Protect ---
-setupSingleFileTool({
-  dropzoneId: 'protect-dropzone',
-  fileInputId: 'protect-file-input',
-  fileListId: 'protect-file-list',
-  btnId: 'protect-btn',
-  formId: 'protect-form',
-  endpoint: '/protect',
-  workingLabel: 'Locking…',
-  idleLabel: 'Protect it',
-  collectExtraFormData: (formData) => {
-    formData.append('password', document.getElementById('protect-password').value);
+setupTool({
+  name: 'split', working: 'Splitting…', label: 'Split it',
+  extra: fd => {
+    fd.append('mode', document.querySelector('input[name="split-mode-choice"]:checked').value);
+    fd.append('ranges', $('split-ranges').value);
   },
-  renderResult: (data) => {
-    showSimpleResult('File is now password-protected', null, data.download_url, 'Download');
-  },
+  render: data => showResults(data, [simpleResult(`Split into ${plural(data.files_created, 'file')}`)],
+    data.files_created > 1 ? 'Download all (.zip)' : 'Download'),
 });
 
-// --- Unlock ---
-setupSingleFileTool({
-  dropzoneId: 'unlock-dropzone',
-  fileInputId: 'unlock-file-input',
-  fileListId: 'unlock-file-list',
-  btnId: 'unlock-btn',
-  formId: 'unlock-form',
-  endpoint: '/unlock',
-  workingLabel: 'Unlocking…',
-  idleLabel: 'Unlock it',
-  collectExtraFormData: (formData) => {
-    formData.append('password', document.getElementById('unlock-password').value);
+setupTool({
+  name: 'rotate', working: 'Rotating…', label: 'Rotate it',
+  extra: fd => {
+    fd.append('angle', document.querySelector('input[name="rotate-angle"]:checked').value);
+    fd.append('pages', $('rotate-pages').value || 'all');
   },
-  renderResult: (data) => {
-    showSimpleResult('Password removed', null, data.download_url, 'Download');
-  },
+  render: data => showResults(data, [simpleResult(`Rotated ${data.pages_rotated} of ${plural(data.total_pages, 'page')}`)], 'Download'),
+});
+
+setupTool({
+  name: 'protect', working: 'Locking…', label: 'Protect it',
+  extra: fd => fd.append('password', $('protect-password').value),
+  render: data => showResults(data, [simpleResult('Your file is now locked with a password')], 'Download'),
+});
+
+setupTool({
+  name: 'unlock', working: 'Unlocking…', label: 'Unlock it',
+  extra: fd => fd.append('password', $('unlock-password').value),
+  render: data => showResults(data, [simpleResult('Password removed')], 'Download'),
 });

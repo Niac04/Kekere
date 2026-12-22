@@ -96,6 +96,7 @@ main {
 .mode-tabs {
   display: flex;
   justify-content: center;
+  flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 24px;
 }
@@ -317,6 +318,26 @@ main {
 }
 .result-error { color: #E08A6F; font-size: 13px; }
 
+/* What a target size cost in quality */
+.cost-panel {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--cost-color);
+  background: var(--surface);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.cost-panel.none { --cost-color: var(--green); }
+.cost-panel.mild { --cost-color: var(--cream-dim); }
+.cost-panel.strong { --cost-color: var(--gold); }
+.cost-panel.extreme { --cost-color: #E08A6F; }
+.cost-title { margin: 0; font-weight: 600; color: var(--cost-color); }
+.cost-panel ul { margin: 8px 0 0; padding-left: 18px; color: var(--cream); }
+.cost-panel li + li { margin-top: 6px; }
+.cost-tip { margin: 10px 0 0; color: var(--cream-dim); }
+.target-hint { max-width: 440px; margin: 10px auto 0; line-height: 1.6; }
+
 .squeeze-track {
   position: relative;
   height: 10px;
@@ -372,4 +393,64 @@ footer {
 
 @media (prefers-reduced-motion: reduce) {
   .squeeze-fill { transition: none; }
+}
+
+/* Keyboard focus */
+:focus-visible { outline: 2px solid var(--gold); outline-offset: 3px; }
+#results-title:focus { outline: none; }
+
+/* Long names must never push the layout sideways */
+.file-row .fname, .result-name span { min-width: 0; overflow-wrap: anywhere; }
+.file-row .fright { flex-shrink: 0; margin-left: 12px; }
+.file-row .fremove, .file-row .fmove { min-width: 32px; min-height: 32px; }
+.file-row .fmove {
+  background: transparent; border: 1px solid var(--border); border-radius: 6px;
+  color: var(--cream-dim); font-size: 14px; cursor: pointer;
+}
+.file-row .fmove:disabled { opacity: 0.3; cursor: default; }
+.file-row .fmove:not(:disabled):hover { color: var(--gold); border-color: var(--gold-dim); }
+
+/* Size shortcuts */
+.target-chips { display: flex; justify-content: center; gap: 8px; margin-top: 12px; }
+.chip {
+  padding: 8px 14px; border-radius: 999px; border: 1px solid var(--border);
+  background: transparent; color: var(--cream-dim);
+  font-family: var(--font-mono); font-size: 12px; cursor: pointer;
+}
+.chip:hover { border-color: var(--gold-dim); color: var(--cream); }
+
+.pw-toggle, .text-btn {
+  background: none; border: none; padding: 8px; color: var(--gold);
+  font-family: var(--font-body); font-size: 13px; cursor: pointer;
+  text-decoration: underline; text-underline-offset: 3px;
+}
+.pw-toggle { padding: 0 4px; }
+
+/* Messages and progress */
+.message {
+  margin-top: 20px; padding: 12px 14px; border-radius: 10px;
+  border: 1px solid #E08A6F; background: var(--surface);
+  color: #F0A890; font-size: 14px; line-height: 1.5;
+}
+.progress { margin-top: 24px; }
+.progress p { margin: 0 0 10px; font-size: 14px; color: var(--cream-dim); }
+.progress-fill {
+  height: 100%; width: 0; border-radius: 999px; background: var(--gold);
+  transition: width 0.2s ease;
+}
+.progress-fill.busy { width: 35%; animation: slide 1.4s ease-in-out infinite; }
+@keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(290%); } }
+
+.result-links { display: flex; gap: 16px; margin-top: 12px; font-size: 13px; }
+.result-links a { color: var(--gold); text-underline-offset: 3px; }
+.after-actions { display: flex; justify-content: center; gap: 16px; margin-top: 12px; }
+.keep-note { text-align: center; line-height: 1.6; }
+
+@media (max-width: 480px) {
+  .mode-tabs { display: grid; grid-template-columns: repeat(3, 1fr); }
+  .mode-tab { padding: 11px 6px; }
+  .target-input-wrap input, .target-input-wrap input[type="password"] { font-size: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .progress-fill.busy { animation: none; width: 100%; opacity: 0.6; }
 }

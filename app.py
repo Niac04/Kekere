@@ -1,12 +1,17 @@
 import os
-import uuid
+import re
 import shutil
+import time
+import uuid
 import zipfile
-from flask import Flask, request, render_template, send_file, jsonify, after_this_request
+from contextlib import contextmanager
 
-from compressor import compress_pdf, compress_to_target, merge_pdfs, PRESETS
-from pdf_tools import split_pdf, rotate_pdf, protect_pdf, unlock_pdf, PageSpecError
 import pikepdf
+from flask import Flask, jsonify, render_template, request, send_file, url_for
+
+from compressor import PRESETS, compress_pdf, merge_pdfs
+from pdf_tools import PageSpecError, protect_pdf, rotate_pdf, split_pdf, unlock_pdf
+from target_size import compress_to_target
 
 app = Flask(__name__)
 
@@ -19,8 +24,168 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 # --- Free tier limits (tune these once you add a paid tier) ---
 MAX_FILE_SIZE_MB = 70
 MAX_FILES_PER_REQUEST = 5
-app.config["MAX_CONTENT_LENGTH"] = MAX_FILE_SIZE_MB * MAX_FILES_PER_REQUEST * 1024 * 1024
+MAX_TOTAL_MB = 95  # PythonAnywhere refuses uploads over 100MB per request
+app.config["MAX_CONTENT_LENGTH"] = MAX_TOTAL_MB * 1024 * 1024
 
+# Results stay this long so a dropped download can be tried again.
+KEEP_MINUTES = 30
+
+
+class UserError(Exception):
+    """A problem the user can fix. The message is shown to them as is."""
+
+
+# --- Files and folders -----------------------------------------------------
+
+def clean_name(raw):
+    """Turn whatever the browser sent into a safe file name with no folders."""
+    name = re.split(r"[\\/]", raw or "")[-1]
+    name = re.sub(r'[\x00-\x1f\x7f<>:"|?*]', "_", name).strip(" .")
+    stem, ext = os.path.splitext(name)
+    # Linux allows 255 bytes per name; leave room for suffixes like _page12
+    stem = stem.encode("utf-8", "ignore")[:150].decode("utf-8", "ignore").strip()
+    return (stem or "document") + ext.lower()
+
+
+def unique_name(name, taken):
+    stem, ext = os.path.splitext(name)
+    n = 2
+    while name.lower() in taken:
+        name = f"{stem} ({n}){ext}"
+        n += 1
+    taken.add(name.lower())
+    return name
+
+
+def job_folder(job_id):
+    """The output folder for a job, or None if the id is not one of ours."""
+    try:
+        if str(uuid.UUID(job_id)) != job_id:
+            return None
+    except ValueError:
+        return None
+    return os.path.join(OUTPUT_DIR, job_id)
+
+
+def sweep_old_jobs():
+    """Delete leftovers older than KEEP_MINUTES. Runs on every request."""
+    cutoff = time.time() - KEEP_MINUTES * 60
+    for root in (UPLOAD_DIR, OUTPUT_DIR):
+        for entry in os.scandir(root):
+            try:
+                if entry.is_dir(follow_symlinks=False) and entry.stat().st_mtime < cutoff:
+                    shutil.rmtree(entry.path, ignore_errors=True)
+            except FileNotFoundError:
+                pass  # another worker got there first
+
+
+class Job:
+    def __init__(self):
+        self.id = str(uuid.uuid4())
+        self.uploads = os.path.join(UPLOAD_DIR, self.id)
+        self.outputs = os.path.join(OUTPUT_DIR, self.id)
+        self.taken = set()
+        os.makedirs(self.uploads)
+        os.makedirs(self.outputs)
+
+    def receive(self, upload):
+        """Save one upload and check it really is a PDF. Returns (name, path)."""
+        name = clean_name(upload.filename)
+        if not name.lower().endswith(".pdf"):
+            raise UserError(f"{name} is not a PDF.")
+        name = unique_name(name, self.taken)
+        path = os.path.join(self.uploads, name)
+        upload.save(path)
+        if os.path.getsize(path) > MAX_FILE_SIZE_MB * 1024 * 1024:
+            raise UserError(f"{name} is over the {MAX_FILE_SIZE_MB}MB limit.")
+        with open(path, "rb") as f:
+            if b"%PDF" not in f.read(1024):
+                raise UserError(f"{name} is not a real PDF, even though its name says so.")
+        return name, path
+
+    def output(self, name):
+        return os.path.join(self.outputs, name)
+
+    def zip(self, zip_name, names):
+        with zipfile.ZipFile(self.output(zip_name), "w", zipfile.ZIP_DEFLATED) as zf:
+            for name in names:
+                zf.write(self.output(name), arcname=name)
+        return self.link(zip_name)
+
+    def link(self, name):
+        return url_for("download", job_id=self.id, filename=name)
+
+
+def explain(error):
+    """A message the user can act on, for any error a PDF can cause."""
+    if isinstance(error, (UserError, PageSpecError)):
+        return str(error)
+    if isinstance(error, pikepdf.PasswordError):
+        return "This PDF is locked with a password. Remove it in the Unlock tab first."
+    if isinstance(error, pikepdf.PdfError):
+        return "This PDF looks damaged, so it could not be opened."
+    app.logger.exception("Unexpected error", exc_info=error)
+    return "Something went wrong with this file. Please try again."
+
+
+@contextmanager
+def new_job():
+    """Uploads always go at the end; results go too if the job failed."""
+    job = Job()
+    try:
+        yield job
+    except Exception:
+        shutil.rmtree(job.outputs, ignore_errors=True)
+        raise
+    finally:
+        shutil.rmtree(job.uploads, ignore_errors=True)
+
+
+def uploaded_files(at_least=1, at_most=MAX_FILES_PER_REQUEST):
+    files = [f for f in request.files.getlist("pdfs") if f.filename]
+    if len(files) < at_least:
+        raise UserError("Choose a PDF first." if at_least == 1
+                        else f"Choose at least {at_least} PDFs.")
+    if len(files) > at_most:
+        raise UserError("This tool works on one file at a time." if at_most == 1
+                        else f"You can send up to {at_most} files at once.")
+    return files
+
+
+# --- Every request ---------------------------------------------------------
+
+@app.before_request
+def before():
+    if request.endpoint != "static":
+        sweep_old_jobs()
+
+
+@app.after_request
+def after(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"  # job links are private
+    return response
+
+
+@app.errorhandler(UserError)
+@app.errorhandler(PageSpecError)
+@app.errorhandler(pikepdf.PasswordError)
+@app.errorhandler(pikepdf.PdfError)
+def bad_file(error):
+    return jsonify({"error": explain(error)}), 400
+
+
+@app.errorhandler(413)
+def too_big(_):
+    return jsonify({"error": f"That upload is too big. The limit is {MAX_TOTAL_MB}MB in total."}), 413
+
+
+@app.errorhandler(500)
+def crashed(_):
+    return jsonify({"error": "Something went wrong on our side. Please try again."}), 500
+
+
+# --- Pages and tools -------------------------------------------------------
 
 @app.route("/")
 def index():
@@ -28,362 +193,155 @@ def index():
         "index.html",
         max_file_size_mb=MAX_FILE_SIZE_MB,
         max_files=MAX_FILES_PER_REQUEST,
+        max_total_mb=MAX_TOTAL_MB,
+        keep_minutes=KEEP_MINUTES,
     )
 
 
 @app.route("/compress", methods=["POST"])
 def compress():
-    files = request.files.getlist("pdfs")
+    files = uploaded_files()
     preset = request.form.get("preset", "balanced")
-    target_mb_raw = request.form.get("target_mb", "").strip()
-
-    use_target = False
-    target_mb = None
-    if target_mb_raw:
-        try:
-            target_mb = float(target_mb_raw)
-            if target_mb > 0:
-                use_target = True
-        except ValueError:
-            pass
-
     if preset not in PRESETS:
         preset = "balanced"
 
-    if not files or files[0].filename == "":
-        return jsonify({"error": "No files uploaded."}), 400
+    target_mb = None
+    raw = request.form.get("target_mb", "").strip()
+    if raw:
+        try:
+            target_mb = float(raw)
+        except ValueError:
+            target_mb = 0
+        if not 0 < target_mb < float("inf"):
+            raise UserError("Enter a target size in MB, for example 2 or 0.5.")
 
-    if len(files) > MAX_FILES_PER_REQUEST:
-        return jsonify({"error": f"Max {MAX_FILES_PER_REQUEST} files per batch on the free tier."}), 400
-
-    job_id = str(uuid.uuid4())
-    job_upload_dir = os.path.join(UPLOAD_DIR, job_id)
-    job_output_dir = os.path.join(OUTPUT_DIR, job_id)
-    os.makedirs(job_upload_dir, exist_ok=True)
-    os.makedirs(job_output_dir, exist_ok=True)
-
-    results = []
-    try:
-        for f in files:
-            if not f.filename.lower().endswith(".pdf"):
-                results.append({"filename": f.filename, "error": "Not a PDF file."})
-                continue
-
-            in_path = os.path.join(job_upload_dir, f.filename)
-            out_path = os.path.join(job_output_dir, f.filename)
-            f.save(in_path)
-
-            size_mb = os.path.getsize(in_path) / (1024 * 1024)
-            if size_mb > MAX_FILE_SIZE_MB:
-                results.append({"filename": f.filename, "error": f"File exceeds {MAX_FILE_SIZE_MB}MB free-tier limit."})
-                continue
-
+    with new_job() as job:
+        results, done = [], []
+        for upload in files:
+            # One bad file must not sink the rest of the batch.
+            name = clean_name(upload.filename)
             try:
-                if use_target:
-                    stats = compress_to_target(in_path, out_path, target_mb=target_mb)
-                    entry = {
-                        "filename": f.filename,
-                        "before_bytes": stats["before_bytes"],
-                        "after_bytes": stats["after_bytes"],
-                        "saved_pct": stats["saved_pct"],
-                    }
-                    if not stats.get("hit_target"):
-                        entry["note"] = f"Couldn't reach {target_mb}MB without ruining quality — got as small as possible instead."
-                    results.append(entry)
+                name, path = job.receive(upload)
+                if target_mb:
+                    stats = compress_to_target(path, job.output(name), target_mb)
+                    stats["target_mb"] = target_mb
                 else:
-                    stats = compress_pdf(in_path, out_path, preset=preset)
-                    results.append({
-                        "filename": f.filename,
-                        "before_bytes": stats["before_bytes"],
-                        "after_bytes": stats["after_bytes"],
-                        "saved_pct": stats["saved_pct"],
-                    })
-            except Exception as e:
-                results.append({"filename": f.filename, "error": str(e)})
+                    stats = compress_pdf(path, job.output(name), preset=preset)
+                done.append(name)
+                results.append({**stats, "filename": name, "download_url": job.link(name)})
+            except Exception as error:
+                results.append({"filename": name, "error": explain(error)})
 
-        successful = [r for r in results if "error" not in r]
-
-        if not successful:
-            shutil.rmtree(job_upload_dir, ignore_errors=True)
-            shutil.rmtree(job_output_dir, ignore_errors=True)
-            return jsonify({"results": results, "download_url": None})
-
-        if len(successful) == 1:
-            download_url = f"/download/{job_id}/{successful[0]['filename']}"
+        url = None
+        if len(done) == 1:
+            url = job.link(done[0])
+        elif done:
+            url = job.zip("kekere_compressed.zip", done)
         else:
-            zip_path = os.path.join(job_output_dir, "kekere_compressed.zip")
-            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-                for r in successful:
-                    fp = os.path.join(job_output_dir, r["filename"])
-                    zf.write(fp, arcname=r["filename"])
-            download_url = f"/download/{job_id}/kekere_compressed.zip"
-
-        return jsonify({"results": results, "download_url": download_url})
-
-    finally:
-        shutil.rmtree(job_upload_dir, ignore_errors=True)
+            shutil.rmtree(job.outputs, ignore_errors=True)
+        return jsonify({"job_id": job.id, "results": results, "download_url": url})
 
 
 @app.route("/merge", methods=["POST"])
 def merge():
-    files = request.files.getlist("pdfs")
-
-    if not files or len(files) < 2:
-        return jsonify({"error": "Upload at least 2 PDFs to merge."}), 400
-
-    if len(files) > MAX_FILES_PER_REQUEST:
-        return jsonify({"error": f"Max {MAX_FILES_PER_REQUEST} files per batch on the free tier."}), 400
-
-    job_id = str(uuid.uuid4())
-    job_upload_dir = os.path.join(UPLOAD_DIR, job_id)
-    job_output_dir = os.path.join(OUTPUT_DIR, job_id)
-    os.makedirs(job_upload_dir, exist_ok=True)
-    os.makedirs(job_output_dir, exist_ok=True)
-
-    try:
-        in_paths = []
-        for f in files:
-            if not f.filename.lower().endswith(".pdf"):
-                return jsonify({"error": f"{f.filename} is not a PDF."}), 400
-            in_path = os.path.join(job_upload_dir, f.filename)
-            f.save(in_path)
-
-            size_mb = os.path.getsize(in_path) / (1024 * 1024)
-            if size_mb > MAX_FILE_SIZE_MB:
-                return jsonify({"error": f"{f.filename} exceeds {MAX_FILE_SIZE_MB}MB free-tier limit."}), 400
-
-            in_paths.append(in_path)
-
-        out_path = os.path.join(job_output_dir, "kekere_merged.pdf")
-        stats = merge_pdfs(in_paths, out_path)
-
+    files = uploaded_files(at_least=2)
+    with new_job() as job:
+        paths = [job.receive(f)[1] for f in files]
+        stats = merge_pdfs(paths, job.output("kekere_merged.pdf"))
         return jsonify({
+            "job_id": job.id,
             "files_merged": stats["files_merged"],
             "after_bytes": stats["after_bytes"],
-            "download_url": f"/download/{job_id}/kekere_merged.pdf",
+            "download_url": job.link("kekere_merged.pdf"),
         })
-
-    except Exception as e:
-        shutil.rmtree(job_output_dir, ignore_errors=True)
-        return jsonify({"error": str(e)}), 500
-    finally:
-        shutil.rmtree(job_upload_dir, ignore_errors=True)
 
 
 @app.route("/split", methods=["POST"])
 def split():
-    files = request.files.getlist("pdfs")
-    mode = request.form.get("mode", "each_page")
-    ranges_spec = request.form.get("ranges", "").strip()
-
-    if not files or files[0].filename == "":
-        return jsonify({"error": "No file uploaded."}), 400
-    if len(files) > 1:
-        return jsonify({"error": "Split works on one file at a time."}), 400
-
-    f = files[0]
-    if not f.filename.lower().endswith(".pdf"):
-        return jsonify({"error": "Not a PDF file."}), 400
-
-    job_id = str(uuid.uuid4())
-    job_upload_dir = os.path.join(UPLOAD_DIR, job_id)
-    job_output_dir = os.path.join(OUTPUT_DIR, job_id)
-    os.makedirs(job_upload_dir, exist_ok=True)
-    os.makedirs(job_output_dir, exist_ok=True)
-
-    try:
-        in_path = os.path.join(job_upload_dir, f.filename)
-        f.save(in_path)
-
-        size_mb = os.path.getsize(in_path) / (1024 * 1024)
-        if size_mb > MAX_FILE_SIZE_MB:
-            return jsonify({"error": f"File exceeds {MAX_FILE_SIZE_MB}MB free-tier limit."}), 400
-
-        if mode == "ranges" and not ranges_spec:
-            return jsonify({"error": "Enter page ranges, e.g. 1-3,4-6"}), 400
-
-        results = split_pdf(in_path, job_output_dir, mode=mode, ranges_spec=ranges_spec if mode == "ranges" else None)
-
-        if len(results) == 1:
-            download_url = f"/download/{job_id}/{results[0]['filename']}"
-        else:
-            zip_path = os.path.join(job_output_dir, "kekere_split.zip")
-            with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-                for r in results:
-                    zf.write(r["path"], arcname=r["filename"])
-            download_url = f"/download/{job_id}/kekere_split.zip"
-
-        return jsonify({
-            "files_created": len(results),
-            "download_url": download_url,
-        })
-
-    except PageSpecError as e:
-        shutil.rmtree(job_output_dir, ignore_errors=True)
-        return jsonify({"error": str(e)}), 400
-    except Exception as e:
-        shutil.rmtree(job_output_dir, ignore_errors=True)
-        return jsonify({"error": "Couldn't split that file. Make sure it's a valid PDF."}), 500
-    finally:
-        shutil.rmtree(job_upload_dir, ignore_errors=True)
+    [upload] = uploaded_files(at_most=1)
+    mode = "ranges" if request.form.get("mode") == "ranges" else "each_page"
+    ranges = request.form.get("ranges", "").strip()
+    if mode == "ranges" and not ranges:
+        raise UserError("Enter the pages you want, for example 1-3, 4-6.")
+    with new_job() as job:
+        _, path = job.receive(upload)
+        parts = split_pdf(path, job.outputs, mode=mode,
+                          ranges_spec=ranges if mode == "ranges" else None)
+        names = [p["filename"] for p in parts]
+        url = job.link(names[0]) if len(names) == 1 else job.zip("kekere_split.zip", names)
+        return jsonify({"job_id": job.id, "files_created": len(names), "download_url": url})
 
 
 @app.route("/rotate", methods=["POST"])
 def rotate():
-    files = request.files.getlist("pdfs")
-    angle_raw = request.form.get("angle", "90")
-    pages_spec = request.form.get("pages", "all").strip() or "all"
-
-    if not files or files[0].filename == "":
-        return jsonify({"error": "No file uploaded."}), 400
-
-    f = files[0]
-    if not f.filename.lower().endswith(".pdf"):
-        return jsonify({"error": "Not a PDF file."}), 400
-
+    [upload] = uploaded_files(at_most=1)
     try:
-        angle = int(angle_raw)
+        angle = int(request.form.get("angle", "90"))
     except ValueError:
-        return jsonify({"error": "Invalid rotation angle."}), 400
-
-    job_id = str(uuid.uuid4())
-    job_upload_dir = os.path.join(UPLOAD_DIR, job_id)
-    job_output_dir = os.path.join(OUTPUT_DIR, job_id)
-    os.makedirs(job_upload_dir, exist_ok=True)
-    os.makedirs(job_output_dir, exist_ok=True)
-
-    try:
-        in_path = os.path.join(job_upload_dir, f.filename)
-        f.save(in_path)
-
-        size_mb = os.path.getsize(in_path) / (1024 * 1024)
-        if size_mb > MAX_FILE_SIZE_MB:
-            return jsonify({"error": f"File exceeds {MAX_FILE_SIZE_MB}MB free-tier limit."}), 400
-
-        out_path = os.path.join(job_output_dir, f.filename)
-        stats = rotate_pdf(in_path, out_path, angle=angle, pages_spec=pages_spec)
-
+        angle = 1
+    if angle % 90:
+        raise UserError("Pick 90, 180 or 270 degrees.")
+    pages = request.form.get("pages", "").strip() or "all"
+    with new_job() as job:
+        name, path = job.receive(upload)
+        stats = rotate_pdf(path, job.output(name), angle=angle, pages_spec=pages)
         return jsonify({
+            "job_id": job.id,
             "pages_rotated": stats["pages_rotated"],
             "total_pages": stats["total_pages"],
-            "download_url": f"/download/{job_id}/{f.filename}",
+            "download_url": job.link(name),
         })
-
-    except PageSpecError as e:
-        shutil.rmtree(job_output_dir, ignore_errors=True)
-        return jsonify({"error": str(e)}), 400
-    except ValueError as e:
-        shutil.rmtree(job_output_dir, ignore_errors=True)
-        return jsonify({"error": str(e)}), 400
-    except Exception as e:
-        shutil.rmtree(job_output_dir, ignore_errors=True)
-        return jsonify({"error": "Couldn't rotate that file. Make sure it's a valid PDF."}), 500
-    finally:
-        shutil.rmtree(job_upload_dir, ignore_errors=True)
 
 
 @app.route("/protect", methods=["POST"])
 def protect():
-    files = request.files.getlist("pdfs")
+    [upload] = uploaded_files(at_most=1)
     password = request.form.get("password", "")
-
-    if not files or files[0].filename == "":
-        return jsonify({"error": "No file uploaded."}), 400
     if not password:
-        return jsonify({"error": "Enter a password."}), 400
-
-    f = files[0]
-    if not f.filename.lower().endswith(".pdf"):
-        return jsonify({"error": "Not a PDF file."}), 400
-
-    job_id = str(uuid.uuid4())
-    job_upload_dir = os.path.join(UPLOAD_DIR, job_id)
-    job_output_dir = os.path.join(OUTPUT_DIR, job_id)
-    os.makedirs(job_upload_dir, exist_ok=True)
-    os.makedirs(job_output_dir, exist_ok=True)
-
-    try:
-        in_path = os.path.join(job_upload_dir, f.filename)
-        f.save(in_path)
-
-        size_mb = os.path.getsize(in_path) / (1024 * 1024)
-        if size_mb > MAX_FILE_SIZE_MB:
-            return jsonify({"error": f"File exceeds {MAX_FILE_SIZE_MB}MB free-tier limit."}), 400
-
-        out_path = os.path.join(job_output_dir, f.filename)
-        protect_pdf(in_path, out_path, password=password)
-
-        return jsonify({"download_url": f"/download/{job_id}/{f.filename}"})
-
-    except Exception as e:
-        shutil.rmtree(job_output_dir, ignore_errors=True)
-        return jsonify({"error": "Couldn't protect that file. Make sure it's a valid PDF."}), 500
-    finally:
-        shutil.rmtree(job_upload_dir, ignore_errors=True)
+        raise UserError("Enter a password.")
+    with new_job() as job:
+        name, path = job.receive(upload)
+        protect_pdf(path, job.output(name), password=password)
+        return jsonify({"job_id": job.id, "download_url": job.link(name)})
 
 
 @app.route("/unlock", methods=["POST"])
 def unlock():
-    files = request.files.getlist("pdfs")
+    [upload] = uploaded_files(at_most=1)
     password = request.form.get("password", "")
-
-    if not files or files[0].filename == "":
-        return jsonify({"error": "No file uploaded."}), 400
     if not password:
-        return jsonify({"error": "Enter the file's password."}), 400
-
-    f = files[0]
-    if not f.filename.lower().endswith(".pdf"):
-        return jsonify({"error": "Not a PDF file."}), 400
-
-    job_id = str(uuid.uuid4())
-    job_upload_dir = os.path.join(UPLOAD_DIR, job_id)
-    job_output_dir = os.path.join(OUTPUT_DIR, job_id)
-    os.makedirs(job_upload_dir, exist_ok=True)
-    os.makedirs(job_output_dir, exist_ok=True)
-
-    try:
-        in_path = os.path.join(job_upload_dir, f.filename)
-        f.save(in_path)
-
-        size_mb = os.path.getsize(in_path) / (1024 * 1024)
-        if size_mb > MAX_FILE_SIZE_MB:
-            return jsonify({"error": f"File exceeds {MAX_FILE_SIZE_MB}MB free-tier limit."}), 400
-
-        out_path = os.path.join(job_output_dir, f.filename)
-        unlock_pdf(in_path, out_path, password=password)
-
-        return jsonify({"download_url": f"/download/{job_id}/{f.filename}"})
-
-    except pikepdf.PasswordError:
-        shutil.rmtree(job_output_dir, ignore_errors=True)
-        return jsonify({"error": "Wrong password for this file."}), 400
-    except Exception as e:
-        shutil.rmtree(job_output_dir, ignore_errors=True)
-        return jsonify({"error": "Couldn't unlock that file."}), 500
-    finally:
-        shutil.rmtree(job_upload_dir, ignore_errors=True)
-
-
-@app.route("/download/<job_id>/<path:filename>")
-def download(job_id, filename):
-    job_output_dir = os.path.join(OUTPUT_DIR, job_id)
-    file_path = os.path.join(job_output_dir, filename)
-
-    if not os.path.isfile(file_path):
-        return "File not found or already expired.", 404
-
-    @after_this_request
-    def cleanup(response):
-        # Delete the job's output folder shortly after serving the file.
+        raise UserError("Enter the file's password.")
+    with new_job() as job:
+        name, path = job.receive(upload)
         try:
-            shutil.rmtree(job_output_dir, ignore_errors=True)
-        except Exception:
-            pass
-        return response
+            unlock_pdf(path, job.output(name), password=password)
+        except pikepdf.PasswordError:
+            raise UserError("That password is wrong for this file.")
+        return jsonify({"job_id": job.id, "download_url": job.link(name)})
 
-    return send_file(file_path, as_attachment=True, download_name=filename)
+
+# --- Results ---------------------------------------------------------------
+
+@app.route("/download/<job_id>/<filename>")
+def download(job_id, filename):
+    folder = job_folder(job_id)
+    # Only serve a name that is really listed in this job's own folder.
+    if not folder or not os.path.isdir(folder) or filename not in os.listdir(folder):
+        return render_template("expired.html", keep_minutes=KEEP_MINUTES), 404
+    look = request.args.get("view") == "1" and filename.endswith(".pdf")
+    response = send_file(os.path.join(folder, filename),
+                         as_attachment=not look, download_name=filename)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+@app.route("/delete/<job_id>", methods=["POST"])
+def delete(job_id):
+    folder = job_folder(job_id)
+    if folder:
+        shutil.rmtree(folder, ignore_errors=True)
+    return jsonify({"deleted": bool(folder) and not os.path.exists(folder)})
 
 
 if __name__ == "__main__":
-    app.run(debug=False, host="0.0.0.0", port=5000)
+    app.run(debug=False, host="127.0.0.1", port=5000)
