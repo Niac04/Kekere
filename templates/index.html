@@ -3,7 +3,10 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Kekere — shrink your PDFs</title>
+<title>Kekere | Shrink your PDFs</title>
+<meta name="description" content="Shrink, merge, split, rotate, lock and unlock PDFs. Built for slow connections. No account needed.">
+<meta name="theme-color" content="#101B2D">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23101B2D'/%3E%3Cpath d='M10 7v18M22 7l-9 9 9 9' stroke='%23E8B84B' stroke-width='4' fill='none'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,600;9..144,700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
@@ -14,35 +17,35 @@
 
 <header class="topbar">
   <div class="wordmark">Kekere<span class="wordmark-dot">.</span></div>
-  <div class="tagline">small file, full quality</div>
+  <div class="tagline">small files, no surprises</div>
 </header>
 
 <main>
   <section class="hero">
     <h1>Your PDFs, <em>kekere</em>.</h1>
-    <p class="subhead">Drop in files too heavy to email. Get them back small enough to send on 2G. Nothing leaves your sessionfiles are deleted right after you download.</p>
+    <p class="subhead">Drop in files too heavy to email. Get them back small enough to send on 2G. Files are deleted automatically, or the moment you say so.</p>
   </section>
 
-  <div class="mode-tabs">
-    <button type="button" class="mode-tab active" data-mode="compress">Compress</button>
-    <button type="button" class="mode-tab" data-mode="merge">Merge</button>
-    <button type="button" class="mode-tab" data-mode="split">Split</button>
-    <button type="button" class="mode-tab" data-mode="rotate">Rotate</button>
-    <button type="button" class="mode-tab" data-mode="protect">Protect</button>
-    <button type="button" class="mode-tab" data-mode="unlock">Unlock</button>
+  <div class="mode-tabs" role="group" aria-label="Choose a tool">
+    <button type="button" class="mode-tab active" data-mode="compress" aria-pressed="true">Compress</button>
+    <button type="button" class="mode-tab" data-mode="merge" aria-pressed="false">Merge</button>
+    <button type="button" class="mode-tab" data-mode="split" aria-pressed="false">Split</button>
+    <button type="button" class="mode-tab" data-mode="rotate" aria-pressed="false">Rotate</button>
+    <button type="button" class="mode-tab" data-mode="protect" aria-pressed="false">Protect</button>
+    <button type="button" class="mode-tab" data-mode="unlock" aria-pressed="false">Unlock</button>
   </div>
 
   <section class="dropzone-wrap" id="compress-mode">
     <form id="compress-form">
-      <div id="dropzone" class="dropzone">
+      <div id="dropzone" class="dropzone" role="button" tabindex="0" aria-label="Choose PDF files">
         <div class="dropzone-inner">
           <svg class="dz-icon" width="40" height="40" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
             <path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
           <p class="dz-text">Drag PDFs here, or <span class="dz-link">choose files</span></p>
-          <p class="dz-sub">Up to {{ max_files }} files · {{ max_file_size_mb }}MB each on the free tier</p>
+          <p class="dz-sub">Up to {{ max_files }} files, {{ max_file_size_mb }}MB each, {{ max_total_mb }}MB in total</p>
         </div>
-        <input type="file" id="file-input" name="pdfs" accept="application/pdf" multiple hidden>
+        <input type="file" id="file-input" name="pdfs" accept="application/pdf,.pdf" multiple hidden>
       </div>
 
       <div class="preset-row">
@@ -69,9 +72,16 @@
           <span>Target a specific file size instead</span>
         </label>
         <div class="target-input-wrap hidden" id="target-input-wrap">
-          <input type="number" id="target-mb" min="0.1" step="0.1" placeholder="e.g. 2" inputmode="decimal">
-          <span class="target-unit">MB</span>
+          <input type="number" id="target-mb" aria-label="Target size in MB" min="0.01" step="any" placeholder="e.g. 2" inputmode="decimal">
+          <span class="target-unit">MB per file</span>
         </div>
+        <div class="target-chips hidden" id="target-chips" role="group" aria-label="Common sizes">
+          <button type="button" class="chip" data-mb="1">1 MB</button>
+          <button type="button" class="chip" data-mb="2">2 MB</button>
+          <button type="button" class="chip" data-mb="4">4 MB</button>
+          <button type="button" class="chip" data-mb="5">5 MB</button>
+        </div>
+        <p class="dz-sub target-hint hidden" id="target-hint">We will hit this size even if quality suffers, then tell you exactly what it cost. Keep your original file. Big documents can take a minute.</p>
       </div>
 
       <div id="file-list" class="file-list"></div>
@@ -82,15 +92,15 @@
 
   <section class="dropzone-wrap hidden" id="merge-mode">
     <form id="merge-form">
-      <div id="merge-dropzone" class="dropzone">
+      <div id="merge-dropzone" class="dropzone" role="button" tabindex="0" aria-label="Choose PDF files">
         <div class="dropzone-inner">
           <svg class="dz-icon" width="40" height="40" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
             <path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
-          <p class="dz-text">Drag 2+ PDFs here, or <span class="dz-link">choose files</span></p>
-          <p class="dz-sub">They'll be combined in the order you add them</p>
+          <p class="dz-text">Drag 2 or more PDFs here, or <span class="dz-link">choose files</span></p>
+          <p class="dz-sub">Use the arrows to put them in the right order</p>
         </div>
-        <input type="file" id="merge-file-input" name="pdfs" accept="application/pdf" multiple hidden>
+        <input type="file" id="merge-file-input" name="pdfs" accept="application/pdf,.pdf" multiple hidden>
       </div>
 
       <div id="merge-file-list" class="file-list"></div>
@@ -101,7 +111,7 @@
 
   <section class="dropzone-wrap hidden" id="split-mode">
     <form id="split-form">
-      <div id="split-dropzone" class="dropzone">
+      <div id="split-dropzone" class="dropzone" role="button" tabindex="0" aria-label="Choose PDF files">
         <div class="dropzone-inner">
           <svg class="dz-icon" width="40" height="40" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
             <path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
@@ -109,7 +119,7 @@
           <p class="dz-text">Drag one PDF here, or <span class="dz-link">choose a file</span></p>
           <p class="dz-sub">Pull pages apart into separate files</p>
         </div>
-        <input type="file" id="split-file-input" name="pdfs" accept="application/pdf" hidden>
+        <input type="file" id="split-file-input" name="pdfs" accept="application/pdf,.pdf" hidden>
       </div>
 
       <div class="preset-row">
@@ -128,7 +138,7 @@
 
       <div class="target-row hidden" id="split-ranges-wrap">
         <div class="target-input-wrap" style="width:100%; justify-content:flex-start;">
-          <input type="text" id="split-ranges" placeholder="e.g. 1-3, 4-6, 9" style="width:100%; text-align:left;">
+          <input type="text" id="split-ranges" aria-label="Page ranges" placeholder="e.g. 1-3, 4-6, 9" style="width:100%; text-align:left;">
         </div>
         <p class="dz-sub" style="margin-top:6px;">Each group becomes its own file. "1-3,4-6,9" makes 3 files.</p>
       </div>
@@ -141,7 +151,7 @@
 
   <section class="dropzone-wrap hidden" id="rotate-mode">
     <form id="rotate-form">
-      <div id="rotate-dropzone" class="dropzone">
+      <div id="rotate-dropzone" class="dropzone" role="button" tabindex="0" aria-label="Choose PDF files">
         <div class="dropzone-inner">
           <svg class="dz-icon" width="40" height="40" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
             <path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
@@ -149,7 +159,7 @@
           <p class="dz-text">Drag one PDF here, or <span class="dz-link">choose a file</span></p>
           <p class="dz-sub">Fix pages that scanned in sideways or upside down</p>
         </div>
-        <input type="file" id="rotate-file-input" name="pdfs" accept="application/pdf" hidden>
+        <input type="file" id="rotate-file-input" name="pdfs" accept="application/pdf,.pdf" hidden>
       </div>
 
       <div class="preset-row">
@@ -172,9 +182,9 @@
 
       <div class="target-row">
         <div class="target-input-wrap" style="width:100%; justify-content:flex-start;">
-          <input type="text" id="rotate-pages" placeholder="all" style="width:100%; text-align:left;">
+          <input type="text" id="rotate-pages" aria-label="Pages to rotate" placeholder="all" style="width:100%; text-align:left;">
         </div>
-        <p class="dz-sub" style="margin-top:6px;">Which pages to rotate — "all", or e.g. "1,3,5-7"</p>
+        <p class="dz-sub" style="margin-top:6px;">Which pages to rotate. Leave empty for all, or type something like 1,3,5-7</p>
       </div>
 
       <div id="rotate-file-list" class="file-list"></div>
@@ -185,20 +195,21 @@
 
   <section class="dropzone-wrap hidden" id="protect-mode">
     <form id="protect-form">
-      <div id="protect-dropzone" class="dropzone">
+      <div id="protect-dropzone" class="dropzone" role="button" tabindex="0" aria-label="Choose PDF files">
         <div class="dropzone-inner">
           <svg class="dz-icon" width="40" height="40" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
             <path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
           <p class="dz-text">Drag one PDF here, or <span class="dz-link">choose a file</span></p>
-          <p class="dz-sub">Lock it with a password before you share it</p>
+          <p class="dz-sub">Lock it with a password before you share it. We cannot recover a forgotten one.</p>
         </div>
-        <input type="file" id="protect-file-input" name="pdfs" accept="application/pdf" hidden>
+        <input type="file" id="protect-file-input" name="pdfs" accept="application/pdf,.pdf" hidden>
       </div>
 
       <div class="target-row">
         <div class="target-input-wrap" style="width:100%; justify-content:flex-start;">
-          <input type="password" id="protect-password" placeholder="Set a password" style="width:100%; text-align:left;" autocomplete="new-password">
+          <input type="password" id="protect-password" aria-label="Password to set" required placeholder="Set a password" style="width:100%; text-align:left;" autocomplete="new-password">
+          <button type="button" class="pw-toggle" data-for="protect-password">Show</button>
         </div>
       </div>
 
@@ -210,7 +221,7 @@
 
   <section class="dropzone-wrap hidden" id="unlock-mode">
     <form id="unlock-form">
-      <div id="unlock-dropzone" class="dropzone">
+      <div id="unlock-dropzone" class="dropzone" role="button" tabindex="0" aria-label="Choose PDF files">
         <div class="dropzone-inner">
           <svg class="dz-icon" width="40" height="40" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
             <path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
@@ -218,12 +229,13 @@
           <p class="dz-text">Drag one password-protected PDF here, or <span class="dz-link">choose a file</span></p>
           <p class="dz-sub">You'll need to know the password already</p>
         </div>
-        <input type="file" id="unlock-file-input" name="pdfs" accept="application/pdf" hidden>
+        <input type="file" id="unlock-file-input" name="pdfs" accept="application/pdf,.pdf" hidden>
       </div>
 
       <div class="target-row">
         <div class="target-input-wrap" style="width:100%; justify-content:flex-start;">
-          <input type="password" id="unlock-password" placeholder="Enter the file's password" style="width:100%; text-align:left;" autocomplete="current-password">
+          <input type="password" id="unlock-password" aria-label="The file's password" required placeholder="Enter the file's password" style="width:100%; text-align:left;" autocomplete="current-password">
+          <button type="button" class="pw-toggle" data-for="unlock-password">Show</button>
         </div>
       </div>
 
@@ -233,10 +245,22 @@
     </form>
   </section>
 
-  <section id="results" class="results hidden">
-    <h2>Done</h2>
+  <div id="message" class="message hidden" role="alert"></div>
+
+  <div id="progress" class="progress hidden" role="status">
+    <p id="progress-text"></p>
+    <div class="squeeze-track"><div id="progress-fill" class="progress-fill"></div></div>
+  </div>
+
+  <section id="results" class="results hidden" aria-live="polite">
+    <h2 id="results-title" tabindex="-1">Done</h2>
     <div id="results-list" class="results-list"></div>
-    <a id="download-link" class="download-btn" href="#" download>Download</a>
+    <a id="download-link" class="download-btn" href="#">Download</a>
+    <div class="after-actions">
+      <button type="button" id="delete-btn" class="text-btn">Delete my files now</button>
+      <button type="button" id="again-btn" class="text-btn">Start again</button>
+    </div>
+    <p class="dz-sub keep-note" id="keep-note">You can download again for {{ keep_minutes }} minutes. After that the link stops working.</p>
   </section>
 </main>
 
@@ -244,6 +268,9 @@
   <p>Built for slow connections and expensive data. No account needed.</p>
 </footer>
 
+<script>
+  window.KEKERE = { maxFiles: {{ max_files }}, maxFileMb: {{ max_file_size_mb }}, maxTotalMb: {{ max_total_mb }} };
+</script>
 <script src="{{ url_for('static', filename='app.js') }}"></script>
 </body>
 </html>

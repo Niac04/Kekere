@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>File expired | Kekere</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<main>
+  <section class="hero">
+    <h1>That file is gone.</h1>
+    <p class="subhead">Results are deleted after {{ keep_minutes }} minutes to protect your privacy. Run the file again to get a fresh copy.</p>
+    <a class="download-btn" href="{{ url_for('index') }}">Back to Kekere</a>
+  </section>
+</main>
+</body>
+</html>
